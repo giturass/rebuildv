@@ -1,0 +1,141 @@
+name: Build & Release (latest) v2ray linux amd64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build_release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Clone v2ray-core
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/v2fly/v2ray-core.git v2ray-core
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: v2ray-core/go.mod
+          cache-dependency-path: v2ray-core/go.sum
+
+      - name: Patch version output
+        run: |
+          set -euo pipefail
+          cd v2ray-core
+
+          cat > main/commands/version.go <<'EOF'
+          package commands
+
+          import "github.com/v2fly/v2ray-core/v5/main/commands/base"
+
+          var CmdVersion = &base.Command{
+          	UsageLine: "{{.Exec}} version",
+          	Short:     "print version",
+          	Long:      "Prints build information.\n",
+          	Run:       executeVersion,
+          }
+
+          func executeVersion(cmd *base.Command, args []string) {
+          	printVersion()
+          }
+
+          func printVersion() {}
+          EOF
+
+          perl -0pi -e 's/var \(\n\tversion  = "[^"]*"\n\tbuild    = "[^"]*"\n\tcodename = "[^"]*"\n\tintro    = "[^"]*"\n\)/var (\n\tversion  = "1.0.0"\n\tbuild    = "Release"\n\tcodename = "Server"\n\tintro    = ""\n)/s' core.go
+          perl -0pi -e 's/func VersionStatement\(\) \[\]string \{\n\treturn \[\]string\{\n\t\tserial\.Concat\("V2Ray ", Version\(\), " \(", codename, "\) ", build, " \(", runtime\.Version\(\), " ", runtime\.GOOS, "\/", runtime\.GOARCH, "\)"\),\n\t\tintro,\n\t\}\n\}/func VersionStatement() []string {\n\treturn []string{serial.Concat("Server ", Version())}\n}/s' core.go
+          sed -i '/"runtime"/d' core.go
+          sed -i 's/base.RootCommand.Long = ".*"/base.RootCommand.Long = ""/g' main/main.go
+          sed -i '/newError("V2Ray ", Version(), " started").AtWarning().WriteToLog()/d' v2ray.go
+
+          gofmt -w core.go main/main.go main/commands/version.go v2ray.go
+
+          if grep -nE 'V2Ray 5|community-driven|anti-censorship|runtime\.Version|V2Ray .*started' core.go main/main.go main/commands/version.go v2ray.go; then
+            echo "Unexpected version/banner text remains in patched files." >&2
+            exit 1
+          fi
+
+      - name: Build server binary (linux amd64)
+        run: |
+          set -euo pipefail
+          cd v2ray-core
+          GOOS=linux \
+          GOARCH=amd64 \
+          CGO_ENABLED=0 \
+          go build \
+            -o server \
+            -trimpath \
+            -buildvcs=false \
+            -ldflags="-s -w -buildid=" \
+            -v \
+            ./main
+
+      - name: Download geoip & geosite
+        run: |
+          set -euo pipefail
+          cd v2ray-core
+
+          curl -fsSL -o geoip.dat \
+            https://github.com/v2fly/geoip/releases/latest/download/geoip.dat
+
+          curl -fsSL -o geosite.dat \
+            https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat
+
+      - name: Package server.zip
+        run: |
+          set -euo pipefail
+          cd v2ray-core
+
+          chmod +x server
+          zip -9 server.zip server geoip.dat geosite.dat
+
+      - name: Update tag latest (force)
+        run: |
+          set -euo pipefail
+          git tag -f latest
+          git push -f origin latest
+
+      - name: Clean old assets on latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          OWNER="${GITHUB_REPOSITORY%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+
+          if ! gh release view latest --repo "$OWNER/$REPO" >/dev/null 2>&1; then
+            echo "No existing latest release, skip cleanup."
+            exit 0
+          fi
+
+          gh api "/repos/$OWNER/$REPO/releases/tags/latest" \
+            --jq '.assets[] | "\(.id) \(.name)"' \
+          | while read -r id name; do
+              echo "Deleting asset: $name"
+              gh api -X DELETE "/repos/$OWNER/$REPO/releases/assets/$id" >/dev/null
+            done
+
+      - name: Publish GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: latest
+          body: |
+            Server (linux/amd64)
+
+            Included files:
+            - server
+            - geoip.dat
+            - geosite.dat
+          files: |
+            v2ray-core/server.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
