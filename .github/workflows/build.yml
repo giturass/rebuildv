@@ -57,7 +57,7 @@ jobs:
 
           gofmt -w core.go main/main.go main/commands/version.go v2ray.go
 
-          if grep -nE 'V2Ray 5|community-driven|anti-censorship|runtime\.Version|V2Ray .*started' core.go main/main.go main/commands/version.go v2ray.go; then
+          if grep -nE 'V2Ray [0-9]|community-driven|anti-censorship|runtime\.Version|newError\("V2Ray ", Version\(\), " started"\)' core.go main/main.go main/commands/version.go v2ray.go; then
             echo "Unexpected version/banner text remains in patched files." >&2
             exit 1
           fi
